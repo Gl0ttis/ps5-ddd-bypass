@@ -258,172 +258,94 @@ find_cc_pad(pid_t pid, uintptr_t base)
     return 0;
 }
 
-static long
-pt_call(pid_t pid, intptr_t trap, struct reg *bak, intptr_t fn,
-        uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
-{
-    struct reg jmp = *bak;
-    uint64_t retaddr = (uint64_t)trap;
-    jmp.r_rsp -= 2048;
-    jmp.r_rsp &= ~0xFULL;
-    jmp.r_rsp -= 8;
-    struct ptrace_io_desc iod = {
-        .piod_op   = PIOD_WRITE_D,
-        .piod_offs = (void *)jmp.r_rsp,
-        .piod_addr = &retaddr,
-        .piod_len  = 8
-    };
-    if (priv_ptrace(PT_IO, pid, (caddr_t)&iod, 0)) return -100;
-    jmp.r_rip = fn;
-    jmp.r_rdi = a0; jmp.r_rsi = a1; jmp.r_rdx = a2; jmp.r_rcx = a3;
-    if (priv_ptrace(PT_SETREGS, pid, (caddr_t)&jmp, 0)) return -101;
-
-    struct reg ret;
-    int status = 0;
-    for (int tries = 0; tries < 2000; tries++) {
-        if (priv_ptrace(PT_CONTINUE, pid, (caddr_t)1, 0) == -1) return -102;
-        if (waitpid(pid, &status, 0) < 0) return -103;
-        if (!WIFSTOPPED(status)) return -104;
-        if (priv_ptrace(PT_GETREGS, pid, (caddr_t)&ret, 0)) return -105;
-        int sig = WSTOPSIG(status);
-        int at_trap = ((uint64_t)ret.r_rip == (uint64_t)trap ||
-                       (uint64_t)ret.r_rip == (uint64_t)trap + 1);
-        if (sig == SIGTRAP && at_trap) return (long)ret.r_rax;
-    }
-    return -106;
-}
-
 
 /* ------------------------------------------------------------------ */
-/*  Auto-dismiss: find the AutoMounterWrapper Mono AOT module in       */
-/*  SceShellUI at runtime, parse its ELF to locate the method table,   */
-/*  and call the DddPairing IPMI bridge method.                        */
+/*  Auto-dismiss: find the SystemModalDialog Mono AOT module in        */
+/*  SceShellUI and call RequestToClose to close the DDD dialog         */
+/*  through the proper RNPS lifecycle.  The method index (68) is       */
+/*  resolved from .NET metadata embedded in the module.                */
 /* ------------------------------------------------------------------ */
 
-#define AMW_SIG         "sceAutoMounterDddPairing"
-#define AMW_SIG_LEN     24
-#define AMW_MIN_METHOD  500
-#define AMW_MAX_METHOD  900
+#define SMD_SIG         "OnSystemModalDialogClose"
+#define SMD_SIG_LEN     24
+#define SMD_SIG_VA      0x1E48F9
+#define SMD_CLOSE_IDX   68          /* RequestToClose MethodDef index */
 
 static intptr_t
-find_amw_module(pid_t sui)
+resolve_trampoline(pid_t pid, intptr_t mb, uint64_t tramp_va, int index)
+{
+    uint8_t tramp[5];
+    if (kernel_proc_copyout(pid, mb + tramp_va + index * 5, tramp, 5) ||
+        tramp[0] != 0xE8)
+        return 0;
+    int32_t disp; memcpy(&disp, tramp + 1, 4);
+    return mb + tramp_va + index * 5 + 5 + disp;
+}
+
+static uint64_t
+find_trampoline_table(pid_t pid, intptr_t mb,
+                      uint64_t scan_start, uint64_t scan_end)
 {
     uint8_t page[4096];
-    for (unsigned int h = 0; h < 2000; h++) {
-        intptr_t mb = kernel_dynlib_mapbase_addr(sui, h);
-        if (mb <= 0) continue;
-        for (uintptr_t off = 0x10000; off < 0x40000; off += 4096) {
-            if (kernel_proc_copyout(sui, mb + off, page, 4096))
-                continue;
-            for (int i = 0; i <= 4096 - AMW_SIG_LEN; i++) {
-                if (memcmp(page + i, AMW_SIG, AMW_SIG_LEN) == 0)
-                    return mb;
+    for (uintptr_t scan = scan_start; scan < scan_end; scan += 4096) {
+        if (kernel_proc_copyout(pid, mb + scan, page, 4096))
+            continue;
+        for (int i = 0; i < 4096 - 25; i++) {
+            if (page[i] == 0xE8 && page[i+5] == 0xE8 &&
+                page[i+10] == 0xE8 && page[i+15] == 0xE8 &&
+                page[i+20] == 0xE8) {
+                uint64_t tva = scan + i;
+                while (tva > scan_start) {
+                    uint8_t b;
+                    if (kernel_proc_copyout(pid, mb + tva - 5, &b, 1) ||
+                        b != 0xE8)
+                        break;
+                    tva -= 5;
+                }
+                return tva;
             }
         }
     }
     return 0;
 }
 
-struct amw_info { uint64_t tramp_va; uint64_t code_start; uint64_t code_end; int ntramp; };
-
-static int
-find_amw_trampolines(pid_t sui, intptr_t mb, struct amw_info *out)
-{
-    /* The SYMTAB/STRTAB are in an unmapped ELF segment, so we find the
-       method_addresses trampoline table by scanning the rodata section
-       for a run of consecutive CALL (0xE8) opcodes at stride 5. */
-    uint8_t page[4096];
-    for (uintptr_t scan = 0x10000; scan < 0x28000; scan += 4096) {
-        if (kernel_proc_copyout(sui, mb + scan, page, 4096))
-            continue;
-        for (int i = 0; i < 4096 - 25; i++) {
-            if (page[i] == 0xE8 && page[i+5] == 0xE8 &&
-                page[i+10] == 0xE8 && page[i+15] == 0xE8 &&
-                page[i+20] == 0xE8) {
-                /* found 5 consecutive CALLs at stride 5 — this is the
-                   trampoline table.  Walk backward to find the start. */
-                uint64_t tva = scan + i;
-                while (tva > 0x10000) {
-                    uint8_t b;
-                    if (kernel_proc_copyout(sui, mb + tva - 5, &b, 1) || b != 0xE8)
-                        break;
-                    tva -= 5;
-                }
-                /* walk forward to find the end and count entries */
-                int n = 0;
-                uint64_t cs = UINT64_MAX, ce = 0;
-                for (int j = 0; j < 400; j++) {
-                    uint8_t tramp[5];
-                    if (kernel_proc_copyout(sui, mb + tva + j * 5, tramp, 5) ||
-                        tramp[0] != 0xE8)
-                        break;
-                    int32_t disp; memcpy(&disp, tramp + 1, 4);
-                    uint64_t target = tva + j * 5 + 5 + disp;
-                    if (target < cs) cs = target;
-                    if (target > ce) ce = target;
-                    n++;
-                }
-                out->tramp_va   = tva;
-                out->code_start = cs;
-                out->code_end   = ce;
-                out->ntramp     = n;
-                return 0;
-            }
-        }
-    }
-    return -1;
-}
-
 static int
 dismiss_dialog(pid_t sui)
 {
-    intptr_t amw_mb = find_amw_module(sui);
-    if (!amw_mb) {
-        puts("  dismiss: AutoMounterWrapper not found");
+    /* Find SystemModalDialog module by its unique string */
+    intptr_t smd_mb = 0;
+    for (unsigned int h = 0; h < 2000 && !smd_mb; h++) {
+        intptr_t mb = kernel_dynlib_mapbase_addr(sui, h);
+        if (mb <= 0) continue;
+        char buf[SMD_SIG_LEN + 1];
+        memset(buf, 0, sizeof(buf));
+        if (kernel_proc_copyout(sui, mb + SMD_SIG_VA, buf, SMD_SIG_LEN) == 0 &&
+            memcmp(buf, SMD_SIG, SMD_SIG_LEN) == 0)
+            smd_mb = mb;
+    }
+    if (!smd_mb) {
+        puts("  dismiss: SystemModalDialog not found");
         return -1;
     }
-    printf("  dismiss: AMW at 0x%lx\n", (unsigned long)amw_mb);
+    printf("  dismiss: SMD at 0x%lx\n", (unsigned long)smd_mb);
 
-    struct amw_info info;
-    if (find_amw_trampolines(sui, amw_mb, &info) != 0) {
+    /* Find the trampoline table in rodata */
+    uint64_t tramp = find_trampoline_table(sui, smd_mb, 0x180000, 0x1D0000);
+    if (!tramp) {
         puts("  dismiss: trampoline table not found");
         return -2;
     }
-    printf("  dismiss: %d trampolines, code=0x%lx..0x%lx\n",
-           info.ntramp, (unsigned long)info.code_start,
-           (unsigned long)info.code_end);
 
-    /* decode trampolines and collect methods in the right size range */
-    intptr_t candidates[16];
-    int ncand = 0;
-
-    uint64_t prev_target = 0;
-    for (int i = 0; i < info.ntramp && ncand < 16; i++) {
-        uint8_t tramp[5];
-        if (kernel_proc_copyout(sui, amw_mb + info.tramp_va + i * 5, tramp, 5))
-            break;
-        int32_t disp; memcpy(&disp, tramp + 1, 4);
-        uint64_t target = info.tramp_va + i * 5 + 5 + disp;
-
-        if (prev_target >= info.code_start && prev_target <= info.code_end) {
-            uint64_t size = target > prev_target ? target - prev_target
-                                                 : info.code_end - prev_target;
-            if (size >= AMW_MIN_METHOD && size <= AMW_MAX_METHOD)
-                candidates[ncand++] = amw_mb + prev_target;
-        }
-        prev_target = target;
+    /* Resolve RequestToClose (MethodDef index 68). */
+    intptr_t fn = resolve_trampoline(sui, smd_mb, tramp, SMD_CLOSE_IDX);
+    if (!fn) {
+        puts("  dismiss: could not resolve RequestToClose");
+        return -3;
     }
-    if (prev_target >= info.code_start && prev_target <= info.code_end && ncand < 16) {
-        uint64_t size = info.code_end - prev_target;
-        if (size >= AMW_MIN_METHOD && size <= AMW_MAX_METHOD)
-            candidates[ncand++] = amw_mb + prev_target;
-    }
+    printf("  dismiss: RequestToClose at 0x%lx\n", (unsigned long)fn);
 
-    printf("  dismiss: %d candidate methods\n", ncand);
-    if (ncand == 0) return -3;
-
-    /* try each candidate — with bypass flags set, all DDD operations
-       are safe (pairing succeeds via emu, shutdown is skipped) */
+    /* pt_call RequestToClose with a very short hold — just enough to
+       fire the close event, then detach.  The event processes async. */
     intptr_t base = kernel_dynlib_mapbase_addr(sui, 0);
     intptr_t trap = find_cc_pad(sui, (uintptr_t)base);
     if (!trap) return -4;
@@ -433,13 +355,40 @@ dismiss_dialog(pid_t sui)
         priv_ptrace(PT_DETACH, sui, 0, 0);
         return -6;
     }
-    struct reg bak;
-    priv_ptrace(PT_GETREGS, sui, (caddr_t)&bak, 0);
 
-    for (int i = 0; i < ncand; i++) {
-        long r = pt_call(sui, trap, &bak, candidates[i], 1, 0, 0, 0);
-        printf("  dismiss: method 0x%lx -> 0x%lx\n",
-               (unsigned long)(candidates[i] - amw_mb), r);
+    struct reg bak;
+    if (priv_ptrace(PT_GETREGS, sui, (caddr_t)&bak, 0)) {
+        priv_ptrace(PT_DETACH, sui, 0, 0);
+        return -7;
+    }
+
+    struct reg jmp = bak;
+    uint64_t retaddr = (uint64_t)trap;
+    jmp.r_rsp -= 2048;
+    jmp.r_rsp &= ~0xFULL;
+    jmp.r_rsp -= 8;
+    struct ptrace_io_desc iod = {
+        .piod_op = PIOD_WRITE_D, .piod_offs = (void *)jmp.r_rsp,
+        .piod_addr = &retaddr, .piod_len = 8
+    };
+    priv_ptrace(PT_IO, sui, (caddr_t)&iod, 0);
+    jmp.r_rip = fn;
+    jmp.r_rdi = 0; jmp.r_rsi = 0; jmp.r_rdx = 0; jmp.r_rcx = 0;
+    priv_ptrace(PT_SETREGS, sui, (caddr_t)&jmp, 0);
+
+    int status = 0;
+    for (int t = 0; t < 100; t++) {
+        if (priv_ptrace(PT_CONTINUE, sui, (caddr_t)1, 0) == -1) break;
+        if (waitpid(sui, &status, 0) < 0) break;
+        if (!WIFSTOPPED(status)) break;
+        struct reg ret;
+        priv_ptrace(PT_GETREGS, sui, (caddr_t)&ret, 0);
+        if (WSTOPSIG(status) == SIGTRAP &&
+            ((uint64_t)ret.r_rip == (uint64_t)trap ||
+             (uint64_t)ret.r_rip == (uint64_t)trap + 1)) {
+            printf("  dismiss: RequestToClose() = 0x%lx\n", (long)ret.r_rax);
+            break;
+        }
     }
 
     priv_ptrace(PT_SETREGS, sui, (caddr_t)&bak, 0);

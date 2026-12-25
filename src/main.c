@@ -7,12 +7,22 @@
  * the PSN call is unreachable, so the drive shuts down and discs are
  * never read.
  *
- * This payload writes three .bss bytes in SceShellCore via
+ * This payload writes four .bss bytes in SceShellCore via
  * kernel_proc_copyin (data-only, no code patching):
  *
- *   1. Skip gate 1  — shutdownDdd() early-return flag.
- *   2. Skip gate 2  — DDD pairing-cancel handler flag (gate1 + 7).
- *   3. EMU flag     — dddPairingEmu() success flag   (gate1 + 1).
+ *   1. Skip gate 1  — shutdownDdd() early-return flag       (gate1).
+ *   2. Skip gate 2  — DDD pairing-cancel handler flag       (gate1 + 7).
+ *   3. EMU flag     — dddPairingEmu() success flag          (gate1 + 1).
+ *   4. EMU chk      — checkDddPairingStatusEmu() override   (gate1 + 0xC).
+ *
+ * After the flags are set the payload auto-dismisses the on-screen
+ * pairing dialog.  It locates the AutoMounterWrapper Mono AOT module
+ * inside SceShellUI at runtime (by scanning loaded modules for a known
+ * string, then finding the method-trampoline table), and pt_calls
+ * candidate IPMI-bridge methods until one triggers the pairing flow.
+ * With the bypass flags in place the pairing succeeds via emulation,
+ * the IPMI response reaches SceShellUI's BootManager, and the dialog
+ * closes — no controller input required.
  *
  * The payload auto-detects firmware by checking a signature string at
  * a per-version VA in SceShellCore, then applies the correct offsets.
@@ -26,16 +36,21 @@
 #include <string.h>
 
 #include <errno.h>
-#include <stdbool.h>
 #include <stdlib.h>
+#include <unistd.h>
 #include <sys/types.h>
+#include <sys/syscall.h>
 #include <sys/sysctl.h>
 #include <sys/user.h>
+#include <sys/ptrace.h>
+#include <sys/wait.h>
+#include <machine/reg.h>
 #include <ps5/kernel.h>
 #include <ps5/mdbg.h>
 
 #define SC_ENTRY_OFF    0x80ULL
 #define SC_SIG_LEN      16
+#define PTRACE_AUTHID   0x4800000000010003ULL
 
 static const uint8_t expected_sig[SC_SIG_LEN] = {
     '[', 'D', 'D', 'D', ']', ' ', 'T', 'h',
@@ -92,6 +107,10 @@ static const struct fw_entry fw_table[] = {
 
 #define FW_TABLE_SIZE (sizeof(fw_table) / sizeof(fw_table[0]))
 
+/* ------------------------------------------------------------------ */
+/*  Notifications                                                      */
+/* ------------------------------------------------------------------ */
+
 typedef struct notify_request {
     char useless[45];
     char message[3075];
@@ -108,8 +127,12 @@ notify(const char *msg)
     sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
 }
 
+/* ------------------------------------------------------------------ */
+/*  Process helpers                                                    */
+/* ------------------------------------------------------------------ */
+
 static int
-find_shellcore_pid(pid_t *out)
+find_proc_pid(const char *name, pid_t *out)
 {
     int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0};
     size_t sz = 0;
@@ -135,7 +158,7 @@ find_shellcore_pid(pid_t *out)
             break;
         off += rec;
         if (p->ki_pid > 0 &&
-            strncmp(p->ki_comm, "SceShellCore", sizeof(p->ki_comm)) == 0) {
+            strncmp(p->ki_comm, name, sizeof(p->ki_comm)) == 0) {
             if (found != -1) { free(buf); return -2; }
             found = p->ki_pid;
         }
@@ -145,6 +168,10 @@ find_shellcore_pid(pid_t *out)
     *out = found;
     return 0;
 }
+
+/* ------------------------------------------------------------------ */
+/*  Bypass flag writes                                                 */
+/* ------------------------------------------------------------------ */
 
 static int
 set_byte(pid_t pid, uintptr_t addr, const char *label)
@@ -173,6 +200,10 @@ set_byte(pid_t pid, uintptr_t addr, const char *label)
     return 0;
 }
 
+/* ------------------------------------------------------------------ */
+/*  Firmware detection                                                 */
+/* ------------------------------------------------------------------ */
+
 static const struct fw_entry *
 detect_firmware(pid_t pid, uintptr_t mb)
 {
@@ -192,20 +223,249 @@ detect_firmware(pid_t pid, uintptr_t mb)
     return NULL;
 }
 
+/* ------------------------------------------------------------------ */
+/*  ptrace-based remote function call (pt_call)                        */
+/* ------------------------------------------------------------------ */
+
+static int
+priv_ptrace(int req, pid_t pid, caddr_t addr, int data)
+{
+    pid_t me = getpid();
+    uint64_t old = kernel_get_ucred_authid(me);
+    if (!old) return -1;
+    if (kernel_set_ucred_authid(me, PTRACE_AUTHID)) return -1;
+    int ret = (int)__syscall(SYS_ptrace, req, pid, addr, data);
+    int se = errno;
+    kernel_set_ucred_authid(me, old);
+    errno = se;
+    return ret;
+}
+
+static intptr_t
+find_cc_pad(pid_t pid, uintptr_t base)
+{
+    uint8_t page[4096];
+    for (uintptr_t off = 0x80000; off < 0x400000; off += 4096) {
+        if (kernel_proc_copyout(pid, (intptr_t)(base + off), page, 4096))
+            continue;
+        for (int i = 0; i < 4096 - 8; i++) {
+            int ok = 1;
+            for (int j = 0; j < 8; j++)
+                if (page[i + j] != 0xCC) { ok = 0; break; }
+            if (ok) return (intptr_t)(base + off + i);
+        }
+    }
+    return 0;
+}
+
+static long
+pt_call(pid_t pid, intptr_t trap, struct reg *bak, intptr_t fn,
+        uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
+{
+    struct reg jmp = *bak;
+    uint64_t retaddr = (uint64_t)trap;
+    jmp.r_rsp -= 2048;
+    jmp.r_rsp &= ~0xFULL;
+    jmp.r_rsp -= 8;
+    struct ptrace_io_desc iod = {
+        .piod_op   = PIOD_WRITE_D,
+        .piod_offs = (void *)jmp.r_rsp,
+        .piod_addr = &retaddr,
+        .piod_len  = 8
+    };
+    if (priv_ptrace(PT_IO, pid, (caddr_t)&iod, 0)) return -100;
+    jmp.r_rip = fn;
+    jmp.r_rdi = a0; jmp.r_rsi = a1; jmp.r_rdx = a2; jmp.r_rcx = a3;
+    if (priv_ptrace(PT_SETREGS, pid, (caddr_t)&jmp, 0)) return -101;
+
+    struct reg ret;
+    int status = 0;
+    for (int tries = 0; tries < 2000; tries++) {
+        if (priv_ptrace(PT_CONTINUE, pid, (caddr_t)1, 0) == -1) return -102;
+        if (waitpid(pid, &status, 0) < 0) return -103;
+        if (!WIFSTOPPED(status)) return -104;
+        if (priv_ptrace(PT_GETREGS, pid, (caddr_t)&ret, 0)) return -105;
+        int sig = WSTOPSIG(status);
+        int at_trap = ((uint64_t)ret.r_rip == (uint64_t)trap ||
+                       (uint64_t)ret.r_rip == (uint64_t)trap + 1);
+        if (sig == SIGTRAP && at_trap) return (long)ret.r_rax;
+    }
+    return -106;
+}
+
+
+/* ------------------------------------------------------------------ */
+/*  Auto-dismiss: find the AutoMounterWrapper Mono AOT module in       */
+/*  SceShellUI at runtime, parse its ELF to locate the method table,   */
+/*  and call the DddPairing IPMI bridge method.                        */
+/* ------------------------------------------------------------------ */
+
+#define AMW_SIG         "sceAutoMounterDddPairing"
+#define AMW_SIG_LEN     24
+#define AMW_MIN_METHOD  500
+#define AMW_MAX_METHOD  900
+
+static intptr_t
+find_amw_module(pid_t sui)
+{
+    uint8_t page[4096];
+    for (unsigned int h = 0; h < 2000; h++) {
+        intptr_t mb = kernel_dynlib_mapbase_addr(sui, h);
+        if (mb <= 0) continue;
+        for (uintptr_t off = 0x10000; off < 0x40000; off += 4096) {
+            if (kernel_proc_copyout(sui, mb + off, page, 4096))
+                continue;
+            for (int i = 0; i <= 4096 - AMW_SIG_LEN; i++) {
+                if (memcmp(page + i, AMW_SIG, AMW_SIG_LEN) == 0)
+                    return mb;
+            }
+        }
+    }
+    return 0;
+}
+
+struct amw_info { uint64_t tramp_va; uint64_t code_start; uint64_t code_end; int ntramp; };
+
+static int
+find_amw_trampolines(pid_t sui, intptr_t mb, struct amw_info *out)
+{
+    /* The SYMTAB/STRTAB are in an unmapped ELF segment, so we find the
+       method_addresses trampoline table by scanning the rodata section
+       for a run of consecutive CALL (0xE8) opcodes at stride 5. */
+    uint8_t page[4096];
+    for (uintptr_t scan = 0x10000; scan < 0x28000; scan += 4096) {
+        if (kernel_proc_copyout(sui, mb + scan, page, 4096))
+            continue;
+        for (int i = 0; i < 4096 - 25; i++) {
+            if (page[i] == 0xE8 && page[i+5] == 0xE8 &&
+                page[i+10] == 0xE8 && page[i+15] == 0xE8 &&
+                page[i+20] == 0xE8) {
+                /* found 5 consecutive CALLs at stride 5 — this is the
+                   trampoline table.  Walk backward to find the start. */
+                uint64_t tva = scan + i;
+                while (tva > 0x10000) {
+                    uint8_t b;
+                    if (kernel_proc_copyout(sui, mb + tva - 5, &b, 1) || b != 0xE8)
+                        break;
+                    tva -= 5;
+                }
+                /* walk forward to find the end and count entries */
+                int n = 0;
+                uint64_t cs = UINT64_MAX, ce = 0;
+                for (int j = 0; j < 400; j++) {
+                    uint8_t tramp[5];
+                    if (kernel_proc_copyout(sui, mb + tva + j * 5, tramp, 5) ||
+                        tramp[0] != 0xE8)
+                        break;
+                    int32_t disp; memcpy(&disp, tramp + 1, 4);
+                    uint64_t target = tva + j * 5 + 5 + disp;
+                    if (target < cs) cs = target;
+                    if (target > ce) ce = target;
+                    n++;
+                }
+                out->tramp_va   = tva;
+                out->code_start = cs;
+                out->code_end   = ce;
+                out->ntramp     = n;
+                return 0;
+            }
+        }
+    }
+    return -1;
+}
+
+static int
+dismiss_dialog(pid_t sui)
+{
+    intptr_t amw_mb = find_amw_module(sui);
+    if (!amw_mb) {
+        puts("  dismiss: AutoMounterWrapper not found");
+        return -1;
+    }
+    printf("  dismiss: AMW at 0x%lx\n", (unsigned long)amw_mb);
+
+    struct amw_info info;
+    if (find_amw_trampolines(sui, amw_mb, &info) != 0) {
+        puts("  dismiss: trampoline table not found");
+        return -2;
+    }
+    printf("  dismiss: %d trampolines, code=0x%lx..0x%lx\n",
+           info.ntramp, (unsigned long)info.code_start,
+           (unsigned long)info.code_end);
+
+    /* decode trampolines and collect methods in the right size range */
+    intptr_t candidates[16];
+    int ncand = 0;
+
+    uint64_t prev_target = 0;
+    for (int i = 0; i < info.ntramp && ncand < 16; i++) {
+        uint8_t tramp[5];
+        if (kernel_proc_copyout(sui, amw_mb + info.tramp_va + i * 5, tramp, 5))
+            break;
+        int32_t disp; memcpy(&disp, tramp + 1, 4);
+        uint64_t target = info.tramp_va + i * 5 + 5 + disp;
+
+        if (prev_target >= info.code_start && prev_target <= info.code_end) {
+            uint64_t size = target > prev_target ? target - prev_target
+                                                 : info.code_end - prev_target;
+            if (size >= AMW_MIN_METHOD && size <= AMW_MAX_METHOD)
+                candidates[ncand++] = amw_mb + prev_target;
+        }
+        prev_target = target;
+    }
+    if (prev_target >= info.code_start && prev_target <= info.code_end && ncand < 16) {
+        uint64_t size = info.code_end - prev_target;
+        if (size >= AMW_MIN_METHOD && size <= AMW_MAX_METHOD)
+            candidates[ncand++] = amw_mb + prev_target;
+    }
+
+    printf("  dismiss: %d candidate methods\n", ncand);
+    if (ncand == 0) return -3;
+
+    /* try each candidate — with bypass flags set, all DDD operations
+       are safe (pairing succeeds via emu, shutdown is skipped) */
+    intptr_t base = kernel_dynlib_mapbase_addr(sui, 0);
+    intptr_t trap = find_cc_pad(sui, (uintptr_t)base);
+    if (!trap) return -4;
+
+    if (priv_ptrace(PT_ATTACH, sui, 0, 0) == -1) return -5;
+    if (waitpid(sui, NULL, 0) == -1) {
+        priv_ptrace(PT_DETACH, sui, 0, 0);
+        return -6;
+    }
+    struct reg bak;
+    priv_ptrace(PT_GETREGS, sui, (caddr_t)&bak, 0);
+
+    for (int i = 0; i < ncand; i++) {
+        long r = pt_call(sui, trap, &bak, candidates[i], 1, 0, 0, 0);
+        printf("  dismiss: method 0x%lx -> 0x%lx\n",
+               (unsigned long)(candidates[i] - amw_mb), r);
+    }
+
+    priv_ptrace(PT_SETREGS, sui, (caddr_t)&bak, 0);
+    priv_ptrace(PT_DETACH, sui, 0, 0);
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/*  main                                                               */
+/* ------------------------------------------------------------------ */
+
 int
 main(void)
 {
     puts("ps5-ddd-bypass v" VERSION);
 
-    pid_t pid = -1;
-    if (find_shellcore_pid(&pid) != 0) {
+    /* ---- find SceShellCore ---- */
+    pid_t sc_pid = -1;
+    if (find_proc_pid("SceShellCore", &sc_pid) != 0) {
         puts("ABORT: SceShellCore not found");
         return 1;
     }
-    printf("SceShellCore pid=%d\n", (int)pid);
+    printf("SceShellCore pid=%d\n", (int)sc_pid);
 
-    intptr_t mb = kernel_dynlib_mapbase_addr(pid, 0);
-    intptr_t entry = kernel_dynlib_entry_addr(pid, 0);
+    intptr_t mb = kernel_dynlib_mapbase_addr(sc_pid, 0);
+    intptr_t entry = kernel_dynlib_entry_addr(sc_pid, 0);
     if (mb <= 0 || entry != mb + (intptr_t)SC_ENTRY_OFF) {
         printf("ABORT: mapbase validation (mb=0x%llx entry=0x%llx)\n",
                (unsigned long long)(uintptr_t)mb,
@@ -214,29 +474,35 @@ main(void)
     }
     printf("mapbase=0x%llx\n", (unsigned long long)(uintptr_t)mb);
 
-    const struct fw_entry *fw = detect_firmware(pid, (uintptr_t)mb);
+    const struct fw_entry *fw = detect_firmware(sc_pid, (uintptr_t)mb);
     if (!fw) {
         puts("ABORT: firmware not recognized (unsupported version?)");
         return 1;
     }
     printf("firmware %s detected\n\n", fw->version);
 
-    uint64_t gate1 = fw->gate1;
-    uint64_t emu   = gate1 + 1;
-    uint64_t gate2 = gate1 + 7;
-
+    /* ---- write bypass flags ---- */
+    uint64_t gate1   = fw->gate1;
     int err = 0;
-    err |= set_byte(pid, (uintptr_t)mb + gate1, "skip gate 1 (shutdownDdd)");
-    err |= set_byte(pid, (uintptr_t)mb + gate2, "skip gate 2 (pairing cancel)");
-    err |= set_byte(pid, (uintptr_t)mb + emu,   "EMU flag (pairing emulation)");
+    err |= set_byte(sc_pid, (uintptr_t)mb + gate1,       "skip gate 1 (shutdownDdd)");
+    err |= set_byte(sc_pid, (uintptr_t)mb + gate1 + 7,   "skip gate 2 (pairing cancel)");
+    err |= set_byte(sc_pid, (uintptr_t)mb + gate1 + 1,   "EMU flag (pairing emulation)");
+    err |= set_byte(sc_pid, (uintptr_t)mb + gate1 + 0xC, "EMU status check override");
 
     if (err) {
         puts("\nFAILED: one or more writes did not succeed");
         return 1;
     }
+    puts("\nbypass flags written OK");
+
+    /* ---- auto-dismiss dialog via SceShellUI ---- */
+    pid_t sui_pid = -1;
+    if (find_proc_pid("SceShellUI", &sui_pid) == 0) {
+        puts("\ndismissing dialog...");
+        dismiss_dialog(sui_pid);
+    }
 
     puts("\nSUCCESS: DDD bypass active");
-    puts("Dismiss the pairing dialog to mount the disc.");
     notify("DDD bypass: active");
     return 0;
 }

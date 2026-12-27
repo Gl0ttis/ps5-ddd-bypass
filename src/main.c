@@ -24,7 +24,6 @@
  * on-screen pairing dialog to be dismissed.
  *
  * After setting flags, the payload:
- *   - Verifies the BD drive is still powered on (DIOCGMEDIASIZE)
  *   - Calls DddRequestMount() via ptrace in SceShellCore to mount
  *     any disc already in the drive
  *   - Dismisses the DDD pairing dialog by calling
@@ -42,11 +41,8 @@
 #include <string.h>
 
 #include <errno.h>
-#include <fcntl.h>
 #include <stdlib.h>
 #include <unistd.h>
-#include <sys/ioctl.h>
-#include <sys/disk.h>
 #include <sys/types.h>
 #include <sys/syscall.h>
 #include <sys/sysctl.h>
@@ -321,7 +317,7 @@ pt_call(pid_t pid, intptr_t trap, struct reg *bak, intptr_t fn,
 /*  Mount trigger: ptrace-call DddRequestMount() in SceShellCore.     */
 /* ------------------------------------------------------------------ */
 
-static int
+static long
 trigger_mount(pid_t pid, intptr_t mb, uint64_t offset)
 {
     intptr_t trap = find_cc_pad(pid, (uintptr_t)mb);
@@ -340,7 +336,7 @@ trigger_mount(pid_t pid, intptr_t mb, uint64_t offset)
     printf("  mount: DddRequestMount() = 0x%lx\n", r);
     priv_ptrace(PT_SETREGS, pid, (caddr_t)&bak, 0);
     priv_ptrace(PT_DETACH, pid, 0, 0);
-    return 0;
+    return r;
 }
 
 /* ------------------------------------------------------------------ */
@@ -451,31 +447,16 @@ main(void)
     }
     puts("\nbypass flags written OK");
 
-    /* ---- verify drive is still powered on ---- */
-    int cd_fd = open("/dev/cd0", O_RDONLY | O_NONBLOCK);
-    if (cd_fd >= 0) {
-        off_t msz = 0;
-        int io_ok = ioctl(cd_fd, DIOCGMEDIASIZE, &msz);
-        close(cd_fd);
-        if (io_ok != 0) {
-            printf("\nWARNING: BD drive not responding (ioctl errno %d)\n", errno);
-            puts("The drive was likely shut down before the bypass could prevent it.");
-            puts("Reboot, re-run Blu-Point, and launch this payload while the pairing dialog is on screen.");
-            notify("DDD bypass: drive not responding \xE2\x80\x94 reboot & re-run Blu-Point");
-            return 1;
-        }
-    } else {
-        printf("\nWARNING: /dev/cd0 open failed (errno %d)\n", errno);
-        puts("The drive was likely shut down before the bypass could prevent it.");
-        puts("Reboot, re-run Blu-Point, and launch this payload while the pairing dialog is on screen.");
-        notify("DDD bypass: drive not responding \xE2\x80\x94 reboot & re-run Blu-Point");
-        return 1;
-    }
-
     /* ---- trigger disc mount for discs already in the drive ---- */
     if (fw->mount_trigger) {
         puts("\ntriggering disc mount...");
-        trigger_mount(sc_pid, mb, fw->mount_trigger);
+        long mr = trigger_mount(sc_pid, mb, fw->mount_trigger);
+        if (mr == (long)0x80F40058) {
+            puts("\nFAILED: drive was shut down before the bypass could prevent it");
+            puts("Reboot, re-run Blu-Point, and launch this payload while the pairing dialog is on screen.");
+            notify("DDD bypass: drive shut down \xE2\x80\x94 reboot & re-run Blu-Point");
+            return 1;
+        }
     }
 
     /* ---- dismiss pairing dialog via SceShellUI ---- */

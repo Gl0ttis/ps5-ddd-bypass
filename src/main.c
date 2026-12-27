@@ -7,22 +7,28 @@
  * the PSN call is unreachable, so the drive shuts down and discs are
  * never read.
  *
- * This payload writes four .bss bytes in SceShellCore via
+ * Requires a Blu-Point jailbreak for early-boot kernel access.
+ *
+ * This payload writes .bss flags in SceShellCore via
  * kernel_proc_copyin (data-only, no code patching):
  *
- *   1. Skip gate 1  — shutdownDdd() early-return flag       (gate1).
- *   2. Skip gate 2  — DDD pairing-cancel handler flag       (gate1 + 7).
- *   3. EMU flag     — dddPairingEmu() success flag          (gate1 + 1).
- *   4. EMU chk      — checkDddPairingStatusEmu() override   (gate1 + 0xC).
+ *   1. shutdown_skip  — shutdownDdd() early-return flag
+ *   2. pairing_emu    — dddPairingEmu() success flag
+ *   3. cancel_skip    — DDD pairing-cancel handler flag
+ *   4. emu_chk        — checkDddPairingStatusEmu() override
+ *   5. mount_unblock  — clears the AutoMounter disc mount block
  *
- * After the flags are set the payload auto-dismisses the on-screen
- * pairing dialog.  It locates the AutoMounterWrapper Mono AOT module
- * inside SceShellUI at runtime (by scanning loaded modules for a known
- * string, then finding the method-trampoline table), and pt_calls
- * candidate IPMI-bridge methods until one triggers the pairing flow.
- * With the bypass flags in place the pairing succeeds via emulation,
- * the IPMI response reaches SceShellUI's BootManager, and the dialog
- * closes — no controller input required.
+ * Flags 1–4 make the DDD pairing succeed via emulation.
+ * Flag 5 tells the AutoMounter's requestMount() that mounting is
+ * allowed, so discs mount immediately without waiting for the
+ * on-screen pairing dialog to be dismissed.
+ *
+ * After setting flags, the payload:
+ *   - Verifies the BD drive is still powered on (DIOCGMEDIASIZE)
+ *   - Calls DddRequestMount() via ptrace in SceShellCore to mount
+ *     any disc already in the drive
+ *   - Dismisses the DDD pairing dialog by calling
+ *     DialogManager.CloseAndClearAllMenus() via ptrace in SceShellUI
  *
  * The payload auto-detects firmware by checking a signature string at
  * a per-version VA in SceShellCore, then applies the correct offsets.
@@ -36,8 +42,11 @@
 #include <string.h>
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include <sys/ioctl.h>
+#include <sys/disk.h>
 #include <sys/types.h>
 #include <sys/syscall.h>
 #include <sys/sysctl.h>
@@ -59,50 +68,61 @@ static const uint8_t expected_sig[SC_SIG_LEN] = {
 
 struct fw_entry {
     const char *version;
-    uint64_t    sig_va;
-    uint64_t    gate1;
+    uint64_t    sig_va;         /* "[DDD] The DDD sh..." detection string */
+
+    /* .bss flags in SceShellCore (offsets from mapbase, written to 0x01) */
+    uint64_t    shutdown_skip;  /* shutdownDdd() early-return flag */
+    uint64_t    pairing_emu;    /* dddPairingEmu() success flag          (shutdown_skip + 1) */
+    uint64_t    cancel_skip;    /* DDD pairing-cancel handler flag       (shutdown_skip + 7) */
+    uint64_t    emu_chk;        /* checkDddPairingStatusEmu() override   (shutdown_skip + 0xC) */
+    uint64_t    mount_unblock;  /* dddIsDiscMountBlocked() override (0 = not needed on 7.x) */
+    uint64_t    mount_trigger;  /* DddRequestMount() code offset */
 };
 
+#define FW(ver, sig, base, munblk, mtrig) \
+    { ver, sig, base, base+1, base+7, base+0xC, munblk, mtrig }
+
 static const struct fw_entry fw_table[] = {
+    /*           version  sig_va      base         mount_unblock  mount_trigger */
     /* 7.x */
-    { "7.00",  0x1B09431, 0x1DAA1A9 },
-    { "7.01",  0x1B09941, 0x1DAA1A9 },
-    { "7.20",  0x1B09215, 0x1DAA1A9 },
-    { "7.40",  0x1B15FFC, 0x1DB61A9 },
-    { "7.60",  0x1B1A3A7, 0x1DBA1A9 },
-    { "7.61",  0x1B1A703, 0x1DBA1A9 },
+    FW("7.00",  0x1B09431, 0x1DAA1A9, 0x1D5C3A8, 0x325B30),
+    FW("7.01",  0x1B09941, 0x1DAA1A9, 0x1D5C3A8, 0x325D3D),
+    FW("7.20",  0x1B09215, 0x1DAA1A9, 0x1D5C3A8, 0x325D3D),
+    FW("7.40",  0x1B15FFC, 0x1DB61A9, 0x1D683A8, 0x32A10D),
+    FW("7.60",  0x1B1A3A7, 0x1DBA1A9, 0x1D6C3A8, 0x329F00),
+    FW("7.61",  0x1B1A703, 0x1DBA1A9, 0x1D6C3A8, 0x329F00),
     /* 8.x */
-    { "8.00",  0x1B81210, 0x1E324D9 },
-    { "8.20",  0x1B8EFD9, 0x1E3E4D9 },
-    { "8.40",  0x1B8E90E, 0x1E3E4D9 },
-    { "8.60",  0x1B92E52, 0x1E424D9 },
+    FW("8.00",  0x1B81210, 0x1E324D9, 0x1DE4530, 0x33BE59),
+    FW("8.20",  0x1B8EFD9, 0x1E3E4D9, 0x1DF0530, 0x33C8E9),
+    FW("8.40",  0x1B8E90E, 0x1E3E4D9, 0x1DF0530, 0x33C8E9),
+    FW("8.60",  0x1B92E52, 0x1E424D9, 0x1DF4530, 0x33C699),
     /* 9.x */
-    { "9.00",  0x1B9FD5D, 0x1F07ECB },
-    { "9.20",  0x1B9FAF2, 0x1F07ECB },
-    { "9.40",  0x1BA0192, 0x1F07ECB },
-    { "9.60",  0x1BA8B55, 0x1F13EEB },
+    FW("9.00",  0x1B9FD5D, 0x1F07ECB, 0x1EB850E, 0x35835C),
+    FW("9.20",  0x1B9FAF2, 0x1F07ECB, 0x1EB850E, 0x358079),
+    FW("9.40",  0x1BA0192, 0x1F07ECB, 0x1EB850E, 0x358749),
+    FW("9.60",  0x1BA8B55, 0x1F13EEB, 0x1EC450E, 0x3587B9),
     /* 10.x */
-    { "10.00", 0x1BA865F, 0x1F1385D },
-    { "10.01", 0x1BA83A9, 0x1F1385D },
-    { "10.20", 0x1BACCDB, 0x1F1B86D },
-    { "10.40", 0x1BACF9D, 0x1F1B89D },
-    { "10.60", 0x1BB1272, 0x1F1F89D },
+    FW("10.00", 0x1BA865F, 0x1F1385D, 0x1EC452C, 0x357860),
+    FW("10.01", 0x1BA83A9, 0x1F1385D, 0x1EC452C, 0x357860),
+    FW("10.20", 0x1BACCDB, 0x1F1B86D, 0x1ECC52C, 0x357860),
+    FW("10.40", 0x1BACF9D, 0x1F1B89D, 0x1ECC52C, 0x3578C0),
+    FW("10.60", 0x1BB1272, 0x1F1F89D, 0x1ED052C, 0x359220),
     /* 11.x */
-    { "11.00", 0x1C3565C, 0x1FAFEEF },
-    { "11.20", 0x1C35A63, 0x1FB3EEF },
-    { "11.40", 0x1C3592F, 0x1FB3EEF },
-    { "11.60", 0x1C3E7BB, 0x1FBBEEF },
+    FW("11.00", 0x1C3565C, 0x1FAFEEF, 0x1F60494, 0x36A4A0),
+    FW("11.20", 0x1C35A63, 0x1FB3EEF, 0x1F64494, 0x36A550),
+    FW("11.40", 0x1C3592F, 0x1FB3EEF, 0x1F64494, 0x36B530),
+    FW("11.60", 0x1C3E7BB, 0x1FBBEEF, 0x1F6C494, 0x36F830),
     /* 12.x */
-    { "12.00", 0x1C56C52, 0x1FD804F },
-    { "12.02", 0x1C56FF4, 0x1FD804F },
-    { "12.20", 0x1C56D9E, 0x1FD804F },
-    { "12.40", 0x1C56EE7, 0x1FD804F },
-    { "12.60", 0x1C5FF95, 0x1FE008F },
-    { "12.70", 0x1C5FEA1, 0x1FE008F },
+    FW("12.00", 0x1C56C52, 0x1FD804F, 0x1F88494, 0x37E3E0),
+    FW("12.02", 0x1C56FF4, 0x1FD804F, 0x1F88494, 0x37E3E0),
+    FW("12.20", 0x1C56D9E, 0x1FD804F, 0x1F88494, 0x37E3E0),
+    FW("12.40", 0x1C56EE7, 0x1FD804F, 0x1F88494, 0x37E3E0),
+    FW("12.60", 0x1C5FF95, 0x1FE008F, 0x1F90494, 0x37EAD0),
+    FW("12.70", 0x1C5FEA1, 0x1FE008F, 0x1F90494, 0x37EAD0),
     /* 13.x */
-    { "13.00", 0x1D58BFE, 0x20E811F },
-    { "13.20", 0x1D61847, 0x20F411F },
-    { "13.60", 0x1D61930, 0x20F411F },
+    FW("13.00", 0x1D58BFE, 0x20E811F, 0x2098494, 0x3BEAA0),
+    FW("13.20", 0x1D61847, 0x20F411F, 0x20A4494, 0x3BF2E0),
+    FW("13.60", 0x1D61930, 0x20F411F, 0x20A4494, 0x3C0000),
 };
 
 #define FW_TABLE_SIZE (sizeof(fw_table) / sizeof(fw_table[0]))
@@ -260,109 +280,15 @@ find_cc_pad(pid_t pid, uintptr_t base)
 
 
 /* ------------------------------------------------------------------ */
-/*  Auto-dismiss: find the SystemModalDialog Mono AOT module in        */
-/*  SceShellUI and call RequestToClose to close the DDD dialog         */
-/*  through the proper RNPS lifecycle.  The method index (68) is       */
-/*  resolved from .NET metadata embedded in the module.                */
+/*  ptrace remote call: call a function in a stopped process and       */
+/*  return its result (RAX).  The process must already be attached.    */
 /* ------------------------------------------------------------------ */
 
-#define SMD_SIG         "OnSystemModalDialogClose"
-#define SMD_SIG_LEN     24
-#define SMD_SIG_VA      0x1E48F9
-#define SMD_CLOSE_IDX   68          /* RequestToClose MethodDef index */
-
-static intptr_t
-resolve_trampoline(pid_t pid, intptr_t mb, uint64_t tramp_va, int index)
+static long
+pt_call(pid_t pid, intptr_t trap, struct reg *bak, intptr_t fn,
+        uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
 {
-    uint8_t tramp[5];
-    if (kernel_proc_copyout(pid, mb + tramp_va + index * 5, tramp, 5) ||
-        tramp[0] != 0xE8)
-        return 0;
-    int32_t disp; memcpy(&disp, tramp + 1, 4);
-    return mb + tramp_va + index * 5 + 5 + disp;
-}
-
-static uint64_t
-find_trampoline_table(pid_t pid, intptr_t mb,
-                      uint64_t scan_start, uint64_t scan_end)
-{
-    uint8_t page[4096];
-    for (uintptr_t scan = scan_start; scan < scan_end; scan += 4096) {
-        if (kernel_proc_copyout(pid, mb + scan, page, 4096))
-            continue;
-        for (int i = 0; i < 4096 - 25; i++) {
-            if (page[i] == 0xE8 && page[i+5] == 0xE8 &&
-                page[i+10] == 0xE8 && page[i+15] == 0xE8 &&
-                page[i+20] == 0xE8) {
-                uint64_t tva = scan + i;
-                while (tva > scan_start) {
-                    uint8_t b;
-                    if (kernel_proc_copyout(pid, mb + tva - 5, &b, 1) ||
-                        b != 0xE8)
-                        break;
-                    tva -= 5;
-                }
-                return tva;
-            }
-        }
-    }
-    return 0;
-}
-
-static int
-dismiss_dialog(pid_t sui)
-{
-    /* Find SystemModalDialog module by its unique string */
-    intptr_t smd_mb = 0;
-    for (unsigned int h = 0; h < 2000 && !smd_mb; h++) {
-        intptr_t mb = kernel_dynlib_mapbase_addr(sui, h);
-        if (mb <= 0) continue;
-        char buf[SMD_SIG_LEN + 1];
-        memset(buf, 0, sizeof(buf));
-        if (kernel_proc_copyout(sui, mb + SMD_SIG_VA, buf, SMD_SIG_LEN) == 0 &&
-            memcmp(buf, SMD_SIG, SMD_SIG_LEN) == 0)
-            smd_mb = mb;
-    }
-    if (!smd_mb) {
-        puts("  dismiss: SystemModalDialog not found");
-        return -1;
-    }
-    printf("  dismiss: SMD at 0x%lx\n", (unsigned long)smd_mb);
-
-    /* Find the trampoline table in rodata */
-    uint64_t tramp = find_trampoline_table(sui, smd_mb, 0x180000, 0x1D0000);
-    if (!tramp) {
-        puts("  dismiss: trampoline table not found");
-        return -2;
-    }
-
-    /* Resolve RequestToClose (MethodDef index 68). */
-    intptr_t fn = resolve_trampoline(sui, smd_mb, tramp, SMD_CLOSE_IDX);
-    if (!fn) {
-        puts("  dismiss: could not resolve RequestToClose");
-        return -3;
-    }
-    printf("  dismiss: RequestToClose at 0x%lx\n", (unsigned long)fn);
-
-    /* pt_call RequestToClose with a very short hold — just enough to
-       fire the close event, then detach.  The event processes async. */
-    intptr_t base = kernel_dynlib_mapbase_addr(sui, 0);
-    intptr_t trap = find_cc_pad(sui, (uintptr_t)base);
-    if (!trap) return -4;
-
-    if (priv_ptrace(PT_ATTACH, sui, 0, 0) == -1) return -5;
-    if (waitpid(sui, NULL, 0) == -1) {
-        priv_ptrace(PT_DETACH, sui, 0, 0);
-        return -6;
-    }
-
-    struct reg bak;
-    if (priv_ptrace(PT_GETREGS, sui, (caddr_t)&bak, 0)) {
-        priv_ptrace(PT_DETACH, sui, 0, 0);
-        return -7;
-    }
-
-    struct reg jmp = bak;
+    struct reg jmp = *bak;
     uint64_t retaddr = (uint64_t)trap;
     jmp.r_rsp -= 2048;
     jmp.r_rsp &= ~0xFULL;
@@ -371,25 +297,103 @@ dismiss_dialog(pid_t sui)
         .piod_op = PIOD_WRITE_D, .piod_offs = (void *)jmp.r_rsp,
         .piod_addr = &retaddr, .piod_len = 8
     };
-    priv_ptrace(PT_IO, sui, (caddr_t)&iod, 0);
+    if (priv_ptrace(PT_IO, pid, (caddr_t)&iod, 0)) return -100;
     jmp.r_rip = fn;
-    jmp.r_rdi = 0; jmp.r_rsi = 0; jmp.r_rdx = 0; jmp.r_rcx = 0;
-    priv_ptrace(PT_SETREGS, sui, (caddr_t)&jmp, 0);
+    jmp.r_rdi = a0; jmp.r_rsi = a1; jmp.r_rdx = a2; jmp.r_rcx = a3;
+    priv_ptrace(PT_SETREGS, pid, (caddr_t)&jmp, 0);
 
     int status = 0;
     for (int t = 0; t < 100; t++) {
-        if (priv_ptrace(PT_CONTINUE, sui, (caddr_t)1, 0) == -1) break;
-        if (waitpid(sui, &status, 0) < 0) break;
-        if (!WIFSTOPPED(status)) break;
+        if (priv_ptrace(PT_CONTINUE, pid, (caddr_t)1, 0) == -1) return -101;
+        if (waitpid(pid, &status, 0) < 0) return -102;
+        if (!WIFSTOPPED(status)) return -103;
         struct reg ret;
-        priv_ptrace(PT_GETREGS, sui, (caddr_t)&ret, 0);
+        priv_ptrace(PT_GETREGS, pid, (caddr_t)&ret, 0);
         if (WSTOPSIG(status) == SIGTRAP &&
             ((uint64_t)ret.r_rip == (uint64_t)trap ||
-             (uint64_t)ret.r_rip == (uint64_t)trap + 1)) {
-            printf("  dismiss: RequestToClose() = 0x%lx\n", (long)ret.r_rax);
-            break;
-        }
+             (uint64_t)ret.r_rip == (uint64_t)trap + 1))
+            return (long)ret.r_rax;
     }
+    return -104;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Mount trigger: ptrace-call DddRequestMount() in SceShellCore.     */
+/* ------------------------------------------------------------------ */
+
+static int
+trigger_mount(pid_t pid, intptr_t mb, uint64_t offset)
+{
+    intptr_t trap = find_cc_pad(pid, (uintptr_t)mb);
+    if (!trap) return -1;
+    if (priv_ptrace(PT_ATTACH, pid, 0, 0) == -1) return -2;
+    if (waitpid(pid, NULL, 0) == -1) {
+        priv_ptrace(PT_DETACH, pid, 0, 0);
+        return -3;
+    }
+    struct reg bak;
+    if (priv_ptrace(PT_GETREGS, pid, (caddr_t)&bak, 0)) {
+        priv_ptrace(PT_DETACH, pid, 0, 0);
+        return -4;
+    }
+    long r = pt_call(pid, trap, &bak, mb + (intptr_t)offset, 0, 0, 0, 0);
+    printf("  mount: DddRequestMount() = 0x%lx\n", r);
+    priv_ptrace(PT_SETREGS, pid, (caddr_t)&bak, 0);
+    priv_ptrace(PT_DETACH, pid, 0, 0);
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Dialog dismiss: find the SystemModalDialog Mono AOT module in      */
+/*  SceShellUI, get the DialogManager singleton via its accessor at    */
+/*  +0xC50, and call CloseAndClearAllMenus() to tear down the DDD      */
+/*  pairing dialog scene.                                              */
+/* ------------------------------------------------------------------ */
+
+#define SMD_MODULE      "Sce.Vsh.ShellUI.SystemModalDialog.dll.sprx"
+#define SMD_ACCESSOR    0xC50      /* DialogManager.get_Instance() */
+#define SMD_CLOSE_ALL   0x93E90   /* DialogManager.CloseAndClearAllMenus() */
+
+static int
+dismiss_dialog(pid_t sui)
+{
+    uint32_t smd_handle = 0;
+    if (kernel_dynlib_handle(sui, SMD_MODULE, &smd_handle) != 0) {
+        puts("  dismiss: SystemModalDialog module not found");
+        return -1;
+    }
+    intptr_t smd_mb = kernel_dynlib_mapbase_addr(sui, smd_handle);
+    if (smd_mb <= 0) return -1;
+    printf("  dismiss: SMD module at 0x%lx (handle %u)\n",
+           (unsigned long)smd_mb, smd_handle);
+
+    intptr_t base = kernel_dynlib_mapbase_addr(sui, 0);
+    intptr_t trap = find_cc_pad(sui, (uintptr_t)base);
+    if (!trap) return -2;
+
+    if (priv_ptrace(PT_ATTACH, sui, 0, 0) == -1) return -3;
+    if (waitpid(sui, NULL, 0) == -1) {
+        priv_ptrace(PT_DETACH, sui, 0, 0);
+        return -4;
+    }
+    struct reg bak;
+    if (priv_ptrace(PT_GETREGS, sui, (caddr_t)&bak, 0)) {
+        priv_ptrace(PT_DETACH, sui, 0, 0);
+        return -5;
+    }
+
+    long dm = pt_call(sui, trap, &bak, smd_mb + SMD_ACCESSOR, 0, 0, 0, 0);
+    if (dm <= 0) {
+        printf("  dismiss: DialogManager accessor returned 0x%lx\n", dm);
+        priv_ptrace(PT_SETREGS, sui, (caddr_t)&bak, 0);
+        priv_ptrace(PT_DETACH, sui, 0, 0);
+        return -6;
+    }
+    printf("  dismiss: DialogManager at 0x%lx\n", dm);
+
+    long r = pt_call(sui, trap, &bak, smd_mb + SMD_CLOSE_ALL,
+                     (uint64_t)dm, 0, 0, 0);
+    printf("  dismiss: CloseAndClearAllMenus() = 0x%lx\n", r);
 
     priv_ptrace(PT_SETREGS, sui, (caddr_t)&bak, 0);
     priv_ptrace(PT_DETACH, sui, 0, 0);
@@ -431,12 +435,15 @@ main(void)
     printf("firmware %s detected\n\n", fw->version);
 
     /* ---- write bypass flags ---- */
-    uint64_t gate1   = fw->gate1;
     int err = 0;
-    err |= set_byte(sc_pid, (uintptr_t)mb + gate1,       "skip gate 1 (shutdownDdd)");
-    err |= set_byte(sc_pid, (uintptr_t)mb + gate1 + 7,   "skip gate 2 (pairing cancel)");
-    err |= set_byte(sc_pid, (uintptr_t)mb + gate1 + 1,   "EMU flag (pairing emulation)");
-    err |= set_byte(sc_pid, (uintptr_t)mb + gate1 + 0xC, "EMU status check override");
+    err |= set_byte(sc_pid, (uintptr_t)mb + fw->shutdown_skip, "shutdownDdd skip");
+    err |= set_byte(sc_pid, (uintptr_t)mb + fw->pairing_emu,   "pairing emulation");
+    err |= set_byte(sc_pid, (uintptr_t)mb + fw->cancel_skip,   "pairing cancel skip");
+    err |= set_byte(sc_pid, (uintptr_t)mb + fw->emu_chk,       "emu status override");
+
+    if (fw->mount_unblock)
+        err |= set_byte(sc_pid, (uintptr_t)mb + fw->mount_unblock,
+                         "disc mount unblock");
 
     if (err) {
         puts("\nFAILED: one or more writes did not succeed");
@@ -444,7 +451,34 @@ main(void)
     }
     puts("\nbypass flags written OK");
 
-    /* ---- auto-dismiss dialog via SceShellUI ---- */
+    /* ---- verify drive is still powered on ---- */
+    int cd_fd = open("/dev/cd0", O_RDONLY | O_NONBLOCK);
+    if (cd_fd >= 0) {
+        off_t msz = 0;
+        int io_ok = ioctl(cd_fd, DIOCGMEDIASIZE, &msz);
+        close(cd_fd);
+        if (io_ok != 0) {
+            printf("\nWARNING: BD drive not responding (ioctl errno %d)\n", errno);
+            puts("The drive was likely shut down before the bypass could prevent it.");
+            puts("Reboot, re-run Blu-Point, and launch this payload while the pairing dialog is on screen.");
+            notify("DDD bypass: drive not responding \xE2\x80\x94 reboot & re-run Blu-Point");
+            return 1;
+        }
+    } else {
+        printf("\nWARNING: /dev/cd0 open failed (errno %d)\n", errno);
+        puts("The drive was likely shut down before the bypass could prevent it.");
+        puts("Reboot, re-run Blu-Point, and launch this payload while the pairing dialog is on screen.");
+        notify("DDD bypass: drive not responding \xE2\x80\x94 reboot & re-run Blu-Point");
+        return 1;
+    }
+
+    /* ---- trigger disc mount for discs already in the drive ---- */
+    if (fw->mount_trigger) {
+        puts("\ntriggering disc mount...");
+        trigger_mount(sc_pid, mb, fw->mount_trigger);
+    }
+
+    /* ---- dismiss pairing dialog via SceShellUI ---- */
     pid_t sui_pid = -1;
     if (find_proc_pid("SceShellUI", &sui_pid) == 0) {
         puts("\ndismissing dialog...");

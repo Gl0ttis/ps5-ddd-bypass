@@ -8,17 +8,19 @@ The PS5 digital-to-disc upgrade drive requires a "registration" (pairing) ceremo
 
 ## Solution
 
-This payload writes three flags in SceShellCore's `.bss` segment via `kernel_proc_copyin` — no code patching, no XOM disable, no hypervisor payload needed:
+This payload writes five flags in SceShellCore's `.bss` segment via `kernel_proc_copyin` — no code patching, no XOM disable, no hypervisor payload needed:
 
 | Flag | Purpose |
 |------|---------|
-| Skip gate 1 | Prevents `shutdownDdd()` from powering off the drive |
-| Skip gate 2 | Prevents the pairing-cancel handler from powering off the drive |
-| EMU flag | Makes `dddPairingEmu()` return success without PSN |
+| `shutdown_skip` | Prevents `shutdownDdd()` from powering off the drive |
+| `pairing_emu` | Makes `dddPairingEmu()` return success without PSN |
+| `cancel_skip` | Prevents the pairing-cancel handler from powering off the drive |
+| `emu_chk` | Makes `checkDddPairingStatusEmu()` return success |
+| `mount_unblock` | Clears the AutoMounter disc mount block so discs mount immediately |
+
+After setting flags, the payload auto-dismisses the on-screen pairing dialog and triggers a disc mount if a disc is already in the drive.
 
 The payload auto-detects the firmware version by checking a build signature in SceShellCore and selects the correct offsets from a built-in table covering 7.00 through 13.60.
-
-Once all three flags are set and the pairing dialog is dismissed, the AutoMounter proceeds normally — it detects the disc media type and mounts it at `/mnt/disc`.
 
 ## Requirements
 
@@ -33,9 +35,8 @@ Once all three flags are set and the pairing dialog is dismissed, the AutoMounte
    ```
    cat ps5-ddd-bypass.elf | nc <PS5_IP> 9021
    ```
-3. A toast notification confirms "DDD bypass: active"
-4. Dismiss the "Register your disc drive" dialog
-5. The disc mounts at `/mnt/disc`
+3. The payload sets all bypass flags, dismisses the pairing dialog, and triggers a disc mount
+4. The disc mounts at `/mnt/disc`
 
 The payload auto-detects the firmware and will abort if the version is not supported.
 

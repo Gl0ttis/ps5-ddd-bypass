@@ -73,54 +73,55 @@ struct fw_entry {
     uint64_t    emu_chk;        /* checkDddPairingStatusEmu() override   (shutdown_skip + 0xC) */
     uint64_t    mount_unblock;  /* dddIsDiscMountBlocked() override (0 = not needed on 7.x) */
     uint64_t    mount_trigger;  /* DddRequestMount() code offset */
+    uint64_t    smd_close;     /* DialogManager.CloseAndClearAllMenus() in SMD module (0 = skip) */
 };
 
-#define FW(ver, sig, base, munblk, mtrig) \
-    { ver, sig, base, base+1, base+7, base+0xC, munblk, mtrig }
+#define FW(ver, sig, base, munblk, mtrig, smd) \
+    { ver, sig, base, base+1, base+7, base+0xC, munblk, mtrig, smd }
 
 static const struct fw_entry fw_table[] = {
-    /*           version  sig_va      base         mount_unblock  mount_trigger */
+    /*           version  sig_va      base         mount_unblock  mount_trigger  smd_close */
     /* 7.x */
-    FW("7.00",  0x1B09431, 0x1DAA1A9, 0x1D5C3A8, 0x325B30),
-    FW("7.01",  0x1B09941, 0x1DAA1A9, 0x1D5C3A8, 0x325D3D),
-    FW("7.20",  0x1B09215, 0x1DAA1A9, 0x1D5C3A8, 0x325D3D),
-    FW("7.40",  0x1B15FFC, 0x1DB61A9, 0x1D683A8, 0x32A10D),
-    FW("7.60",  0x1B1A3A7, 0x1DBA1A9, 0x1D6C3A8, 0x329F00),
-    FW("7.61",  0x1B1A703, 0x1DBA1A9, 0x1D6C3A8, 0x329F00),
+    FW("7.00",  0x1B09431, 0x1DAA1A9, 0x1D5C3A8, 0x325B30, 0),
+    FW("7.01",  0x1B09941, 0x1DAA1A9, 0x1D5C3A8, 0x325D3D, 0),
+    FW("7.20",  0x1B09215, 0x1DAA1A9, 0x1D5C3A8, 0x325D3D, 0),
+    FW("7.40",  0x1B15FFC, 0x1DB61A9, 0x1D683A8, 0x32A10D, 0),
+    FW("7.60",  0x1B1A3A7, 0x1DBA1A9, 0x1D6C3A8, 0x329F00, 0),
+    FW("7.61",  0x1B1A703, 0x1DBA1A9, 0x1D6C3A8, 0x329F00, 0),
     /* 8.x */
-    FW("8.00",  0x1B81210, 0x1E324D9, 0x1DE4530, 0x33BE59),
-    FW("8.20",  0x1B8EFD9, 0x1E3E4D9, 0x1DF0530, 0x33C8E9),
-    FW("8.40",  0x1B8E90E, 0x1E3E4D9, 0x1DF0530, 0x33C8E9),
-    FW("8.60",  0x1B92E52, 0x1E424D9, 0x1DF4530, 0x33C699),
+    FW("8.00",  0x1B81210, 0x1E324D9, 0x1DE4530, 0x33BE59, 0),
+    FW("8.20",  0x1B8EFD9, 0x1E3E4D9, 0x1DF0530, 0x33C8E9, 0),
+    FW("8.40",  0x1B8E90E, 0x1E3E4D9, 0x1DF0530, 0x33C8E9, 0),
+    FW("8.60",  0x1B92E52, 0x1E424D9, 0x1DF4530, 0x33C699, 0),
     /* 9.x */
-    FW("9.00",  0x1B9FD5D, 0x1F07ECB, 0x1EB850E, 0x35835C),
-    FW("9.20",  0x1B9FAF2, 0x1F07ECB, 0x1EB850E, 0x358079),
-    FW("9.40",  0x1BA0192, 0x1F07ECB, 0x1EB850E, 0x358749),
-    FW("9.60",  0x1BA8B55, 0x1F13EEB, 0x1EC450E, 0x3587B9),
+    FW("9.00",  0x1B9FD5D, 0x1F07ECB, 0x1EB850E, 0x35835C, 0),
+    FW("9.20",  0x1B9FAF2, 0x1F07ECB, 0x1EB850E, 0x358079, 0),
+    FW("9.40",  0x1BA0192, 0x1F07ECB, 0x1EB850E, 0x358749, 0),
+    FW("9.60",  0x1BA8B55, 0x1F13EEB, 0x1EC450E, 0x3587B9, 0),
     /* 10.x */
-    FW("10.00", 0x1BA865F, 0x1F1385D, 0x1EC452C, 0x357860),
-    FW("10.01", 0x1BA83A9, 0x1F1385D, 0x1EC452C, 0x357860),
-    FW("10.20", 0x1BACCDB, 0x1F1B86D, 0x1ECC52C, 0x357860),
-    FW("10.40", 0x1BACF9D, 0x1F1B89D, 0x1ECC52C, 0x3578C0),
-    FW("10.60", 0x1BB1272, 0x1F1F89D, 0x1ED052C, 0x359220),
+    FW("10.00", 0x1BA865F, 0x1F1385D, 0x1EC452C, 0x357860, 0),
+    FW("10.01", 0x1BA83A9, 0x1F1385D, 0x1EC452C, 0x357860, 0),
+    FW("10.20", 0x1BACCDB, 0x1F1B86D, 0x1ECC52C, 0x357860, 0),
+    FW("10.40", 0x1BACF9D, 0x1F1B89D, 0x1ECC52C, 0x3578C0, 0),
+    FW("10.60", 0x1BB1272, 0x1F1F89D, 0x1ED052C, 0x359220, 0),
     /* 11.x */
-    FW("11.00", 0x1C3565C, 0x1FAFEEF, 0x1F60494, 0x36A4A0),
-    FW("11.20", 0x1C35A63, 0x1FB3EEF, 0x1F64494, 0x36A550),
-    FW("11.40", 0x1C3592F, 0x1FB3EEF, 0x1F64494, 0x36B530),
-    FW("11.60", 0x1C3E7BB, 0x1FBBEEF, 0x1F6C494, 0x36F830),
+    FW("11.00", 0x1C3565C, 0x1FAFEEF, 0x1F60494, 0x36A4A0, 0),
+    FW("11.20", 0x1C35A63, 0x1FB3EEF, 0x1F64494, 0x36A550, 0),
+    FW("11.40", 0x1C3592F, 0x1FB3EEF, 0x1F64494, 0x36B530, 0),
+    FW("11.60", 0x1C3E7BB, 0x1FBBEEF, 0x1F6C494, 0x36F830, 0),
     /* 12.x */
-    FW("12.00", 0x1C56C52, 0x1FD804F, 0x1F88494, 0x37E3E0),
-    FW("12.02", 0x1C56FF4, 0x1FD804F, 0x1F88494, 0x37E3E0),
-    FW("12.20", 0x1C56D9E, 0x1FD804F, 0x1F88494, 0x37E3E0),
-    FW("12.40", 0x1C56EE7, 0x1FD804F, 0x1F88494, 0x37E3E0),
-    FW("12.60", 0x1C5FF95, 0x1FE008F, 0x1F90494, 0x37EAD0),
-    FW("12.70", 0x1C5FEA1, 0x1FE008F, 0x1F90494, 0x37EAD0),
+    FW("12.00", 0x1C56C52, 0x1FD804F, 0x1F88494, 0x37E3E0, 0),
+    FW("12.02", 0x1C56FF4, 0x1FD804F, 0x1F88494, 0x37E3E0, 0),
+    FW("12.20", 0x1C56D9E, 0x1FD804F, 0x1F88494, 0x37E3E0, 0),
+    FW("12.40", 0x1C56EE7, 0x1FD804F, 0x1F88494, 0x37E3E0, 0),
+    FW("12.60", 0x1C5FF95, 0x1FE008F, 0x1F90494, 0x37EAD0, 0),
+    FW("12.70", 0x1C5FEA1, 0x1FE008F, 0x1F90494, 0x37EAD0, 0),
     /* 13.x */
-    FW("13.00", 0x1D58BFE, 0x20E811F, 0x2098494, 0x3BEAA0),
-    FW("13.20", 0x1D61847, 0x20F411F, 0x20A4494, 0x3BF2E0),
-    FW("13.40", 0x1D618A4, 0x20F411F, 0x20A4494, 0x3BF460),
-    FW("13.42", 0x1D619BA, 0x20F411F, 0x20A4494, 0x3BF460),
-    FW("13.60", 0x1D61930, 0x20F411F, 0x20A4494, 0x3C0000),
+    FW("13.00", 0x1D58BFE, 0x20E811F, 0x2098494, 0x3BEAA0, 0),
+    FW("13.20", 0x1D61847, 0x20F411F, 0x20A4494, 0x3BF2E0, 0x93E90),
+    FW("13.40", 0x1D618A4, 0x20F411F, 0x20A4494, 0x3BF460, 0x93E90),
+    FW("13.42", 0x1D619BA, 0x20F411F, 0x20A4494, 0x3BF460, 0x93E90),
+    FW("13.60", 0x1D61930, 0x20F411F, 0x20A4494, 0x3C0000, 0x94240),
 };
 
 #define FW_TABLE_SIZE (sizeof(fw_table) / sizeof(fw_table[0]))
@@ -349,11 +350,10 @@ trigger_mount(pid_t pid, intptr_t mb, uint64_t offset)
 /* ------------------------------------------------------------------ */
 
 #define SMD_MODULE      "Sce.Vsh.ShellUI.SystemModalDialog.dll.sprx"
-#define SMD_ACCESSOR    0xC50      /* DialogManager.get_Instance() */
-#define SMD_CLOSE_ALL   0x93E90   /* DialogManager.CloseAndClearAllMenus() */
+#define SMD_ACCESSOR    0xC50      /* DialogManager.get_Instance() — stable across FW */
 
 static int
-dismiss_dialog(pid_t sui)
+dismiss_dialog(pid_t sui, uint64_t smd_close)
 {
     uint32_t smd_handle = 0;
     if (kernel_dynlib_handle(sui, SMD_MODULE, &smd_handle) != 0) {
@@ -389,7 +389,7 @@ dismiss_dialog(pid_t sui)
     }
     printf("  dismiss: DialogManager at 0x%lx\n", dm);
 
-    long r = pt_call(sui, trap, &bak, smd_mb + SMD_CLOSE_ALL,
+    long r = pt_call(sui, trap, &bak, smd_mb + (intptr_t)smd_close,
                      (uint64_t)dm, 0, 0, 0);
     printf("  dismiss: CloseAndClearAllMenus() = 0x%lx\n", r);
 
@@ -462,10 +462,12 @@ main(void)
     }
 
     /* ---- dismiss pairing dialog via SceShellUI ---- */
-    pid_t sui_pid = -1;
-    if (find_proc_pid("SceShellUI", &sui_pid) == 0) {
-        puts("\ndismissing dialog...");
-        dismiss_dialog(sui_pid);
+    if (fw->smd_close) {
+        pid_t sui_pid = -1;
+        if (find_proc_pid("SceShellUI", &sui_pid) == 0) {
+            puts("\ndismissing dialog...");
+            dismiss_dialog(sui_pid, fw->smd_close);
+        }
     }
 
     puts("\nSUCCESS: DDD bypass active");

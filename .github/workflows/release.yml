@@ -2,19 +2,26 @@ name: Release
 
 on:
   push:
-    tags:
-      - 'v*'
+    branches: [main]
 
 permissions:
   contents: write
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 jobs:
   release:
+    name: Build and release
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Install LLVM 18
         run: sudo apt-get install -y --no-install-recommends clang-18 lld-18 llvm-18
@@ -25,35 +32,11 @@ jobs:
           unzip -q /tmp/sdk.zip -d /tmp
           echo "PS5_PAYLOAD_SDK=$(find /tmp -type f -name prospero.mk -path '*/toolchain/*' -printf '%h/..\n' | head -1 | xargs realpath)" >> "$GITHUB_ENV"
 
-      - name: Build payload
-        run: make VERSION=${GITHUB_REF_NAME#v}
-
-      - name: Generate changelog
-        id: changelog
-        run: |
-          PREV_TAG=$(git tag --sort=-v:refname | sed -n '2p')
-          if [ -n "$PREV_TAG" ]; then
-            RANGE="${PREV_TAG}..HEAD"
-          else
-            RANGE="HEAD"
-          fi
-          {
-            echo 'body<<CHANGELOG_EOF'
-            git log "$RANGE" --pretty=format:"- %s" --no-merges
-            echo ''
-            echo 'CHANGELOG_EOF'
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Create release
-        uses: softprops/action-gh-release@v2
+      - uses: actions/setup-node@v4
         with:
-          files: ps5-ddd-bypass.elf
-          body: |
-            ${{ steps.changelog.outputs.body }}
+          node-version: 20
 
-            ---
-            Build the ELF locally with the [PS5 Payload SDK](https://github.com/john-tornblom/ps5-payload-sdk):
-            ```
-            make PS5_PAYLOAD_SDK=/path/to/sdk VERSION=${{ github.ref_name }}
-            ```
-          draft: true
+      - name: Semantic Release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: npx --yes -p semantic-release@24 -p @semantic-release/exec@6 semantic-release

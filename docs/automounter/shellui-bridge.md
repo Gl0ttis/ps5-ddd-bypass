@@ -205,18 +205,25 @@ This method tears down all active dialog scenes managed by the `DialogManager`. 
 
 1. Find the SystemModalDialog module via `kernel_dynlib_handle(sui_pid, "Sce.Vsh.ShellUI.SystemModalDialog.dll.sprx", &handle)`
 2. Get its mapbase via `kernel_dynlib_mapbase_addr(sui_pid, handle)`
-3. ptrace-call the `DialogManager.get_Instance()` accessor at `mapbase + 0xC50` to get the singleton pointer
-4. ptrace-call `CloseAndClearAllMenus()` at `mapbase + 0x93E90` with `RDI = singleton pointer`
+3. ptrace-call the `DialogManager.get_Instance()` accessor at `mapbase + smd_accessor` to get the singleton pointer
+4. ptrace-call `CloseAndClearAllMenus()` at `mapbase + smd_close` with `RDI = singleton pointer`
 
-The accessor and method offsets (`0xC50` and `0x93E90`) are Mono AOT compiled code offsets from the .NET MethodDef tokens, resolved via the module's `method_addresses` table. They correspond to fixed MethodDef tokens (`0x06000017` for `get_Instance`, `0x0600001C` for `CloseAndClearAllMenus`) and may shift if the assembly is recompiled across firmware versions.
+Both offsets are per-firmware — they are Mono AOT compiled code offsets from the .NET MethodDef tokens, resolved via the module's `method_addresses` table. They correspond to fixed MethodDef tokens (`0x06000017` for `get_Instance`, `0x0600001C` for `CloseAndClearAllMenus`) but shift across firmware versions as the module is recompiled. Notable variations:
+
+| Firmware | `smd_accessor` | `smd_close` |
+|----------|---------------|-------------|
+| 7.00–7.20 | `0x7E430` | `0x38B0` |
+| 7.40–7.61 | `0xC50` | `0x7E730` |
+| 10.x, 11.00 | `0xC90` | varies |
+| Most others | `0xC50` | varies |
 
 ### DialogManager Class (MethodDef tokens)
 
 | Token | Method | Description |
 |-------|--------|-------------|
-| `0x06000017` | `get_Instance` | Static accessor for the singleton (+0xC50) |
+| `0x06000017` | `get_Instance` | Static accessor for the singleton (per-firmware offset) |
 | `0x06000018` | `.ctor` | Constructor, seeds 69 DialogConfigs + 17 MenuBase handlers |
-| `0x0600001C` | `CloseAndClearAllMenus` | Closes all active dialog scenes (+0x93E90) |
+| `0x0600001C` | `CloseAndClearAllMenus` | Closes all active dialog scenes (per-firmware offset) |
 | `0x0600001D` | `RequestToOpen` | Opens a dialog by DialogParam |
 | `0x0600001E` | `RequestToClose` | Closes a specific dialog by openId |
 | `0x06000021` | `CheckDialogExist` | Check if a dialog name is active |

@@ -350,8 +350,8 @@ trigger_mount(pid_t pid, intptr_t mb, uint64_t offset)
 
 /* ------------------------------------------------------------------ */
 /*  Dialog dismiss: find the SystemModalDialog Mono AOT module in      */
-/*  SceShellUI, get the DialogManager singleton via its accessor at    */
-/*  +0xC50, and call CloseAndClearAllMenus() to tear down the DDD      */
+/*  SceShellUI, get the DialogManager singleton via its per-firmware    */
+/*  accessor, and call CloseAndClearAllMenus() to tear down the DDD    */
 /*  pairing dialog scene.                                              */
 /* ------------------------------------------------------------------ */
 

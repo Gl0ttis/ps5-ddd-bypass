@@ -319,7 +319,7 @@ Monitors DDD physical connection state changes. Checks `sceKernelIccIsExtBDDrive
 
 ## Bypass Mechanism
 
-The `ps5-ddd-bypass` payload writes five `.bss` flags to make the DDD subsystem behave as if pairing succeeded:
+The `ps5-ddd-bypass` payload writes six `.bss` flags to make the DDD subsystem behave as if pairing succeeded:
 
 | Flag | Address (13.20) | Purpose |
 |------|----------------|---------|
@@ -328,8 +328,9 @@ The `ps5-ddd-bypass` payload writes five `.bss` flags to make the DDD subsystem 
 | `g_ddd_cancelSkip` | `0x20F4126` | Prevents the pairing cancel handler from running |
 | `g_ddd_emuStatusOverride` | `0x20F412B` | Makes `checkDddPairingStatusEmu()` return "emu enabled" |
 | `g_ddd_discMountAllowed` | `0x20A4494` | Clears the disc mount block in `requestMount()` |
+| `g_ddd_pairingCompleted` | `0x20A4475` | Marks pairing as completed (survives rest mode resume) |
 
-The first four flags are contiguous (offsets from a base address at `gate1 = 0x20F411F`). The mount block flag is in a separate `.bss` region.
+The first four flags are contiguous (offsets from a base address at `gate1 = 0x20F411F`). The mount block and pairing completed flags are in a separate `.bss` region.
 
 **How the bypass works:**
 
@@ -338,8 +339,11 @@ The first four flags are contiguous (offsets from a base address at `gate1 = 0x2
 3. `g_ddd_cancelSkip = 1` → If the pairing dialog is cancelled, the cancel handler is skipped
 4. `g_ddd_emuStatusOverride = 1` → `checkDddPairingStatusEmu()` reports emu enabled
 5. `g_ddd_discMountAllowed = 1` → `requestMount()` skips the "Disc mount blocked" check, allowing immediate disc mounting
+6. `g_ddd_pairingCompleted = 1` → Marks pairing as done so resume-from-rest-mode checks pass
 
 Flag 5 is the most important for user experience: without it, discs don't mount until the pairing dialog is manually dismissed, even with all other flags set.
+
+Flag 6 fixes rest mode: `DddPairingSync()` returns early via the emu path *before* setting `g_ddd_pairingCompleted = 1` (that happens only after `DddPairingClient_Terminate()`). On resume, the system calls `DddShutDownForSystemResumeNative` which re-checks pairing status — without flag 6, it sees pairing incomplete and shows "Can't use your disc drive."
 
 **Critical timing constraint:** The payload must run while the pairing dialog is still on screen. If the user dismisses the dialog before running the payload, `DddPairingCancel` calls `ShutdownDdd()`, which powers off the drive via `sceKernelIccDisableExtBDDriveOperation()`. Although a power-on API exists (`AM_PowerOnBdDrive`), the drive ignores it once it has entered the ICC shutdown state. The bypass flags can only prevent a *future* shutdown, not reverse one that already happened. A reboot is required to recover.
 

@@ -8,7 +8,7 @@ The PS5 digital-to-disc upgrade drive requires a "registration" (pairing) ceremo
 
 ## Solution
 
-This payload writes five flags in SceShellCore's `.bss` segment via `kernel_proc_copyin` — no code patching, no XOM disable, no hypervisor payload needed:
+This payload writes six flags in SceShellCore's `.bss` segment via `kernel_proc_copyin` — no code patching, no XOM disable, no hypervisor payload needed:
 
 | Flag | Purpose |
 |------|---------|
@@ -17,6 +17,7 @@ This payload writes five flags in SceShellCore's `.bss` segment via `kernel_proc
 | `cancel_skip` | Prevents the pairing-cancel handler from powering off the drive |
 | `emu_chk` | Makes `checkDddPairingStatusEmu()` return success |
 | `mount_unblock` | Clears the AutoMounter disc mount block so discs mount immediately |
+| `pairing_done` | Marks pairing as completed so the bypass survives rest mode resume |
 
 After setting flags, the payload auto-dismisses the on-screen pairing dialog and triggers a disc mount if a disc is already in the drive.
 
@@ -62,7 +63,7 @@ make PS5_PAYLOAD_SDK=/path/to/ps5-payload-sdk VERSION=1.0.0
 
 ## Supported Firmware
 
-7.00, 7.01, 7.20, 7.40, 7.60, 7.61, 8.00, 8.20, 8.40, 8.60, 9.00, 9.20, 9.40, 9.60, 10.00, 10.01, 10.20, 10.40, 10.60, 11.00, 11.20, 11.40, 11.60, 12.00, 12.02, 12.20, 12.40, 12.60, 12.70, 13.00, 13.20, 13.60
+7.00, 7.01, 7.20, 7.40, 7.60, 7.61, 8.00, 8.20, 8.40, 8.60, 9.00, 9.20, 9.40, 9.60, 10.00, 10.01, 10.20, 10.40, 10.60, 11.00, 11.20, 11.40, 11.60, 12.00, 12.02, 12.20, 12.40, 12.60, 12.70, 13.00, 13.20, 13.40, 13.42, 13.60
 
 ## License
 
